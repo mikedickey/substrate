@@ -33,13 +33,14 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	WorkerSupport_MintActorCertificate_FullMethodName     = "/atelet.WorkerSupport/MintActorCertificate"
-	WorkerSupport_AcquireWorkerEpoch_FullMethodName       = "/atelet.WorkerSupport/AcquireWorkerEpoch"
-	WorkerSupport_RegisterWorker_FullMethodName           = "/atelet.WorkerSupport/RegisterWorker"
-	WorkerSupport_SetWorkerSandboxRuntimes_FullMethodName = "/atelet.WorkerSupport/SetWorkerSandboxRuntimes"
-	WorkerSupport_RequestActorSuspend_FullMethodName      = "/atelet.WorkerSupport/RequestActorSuspend"
-	WorkerSupport_GetActorEgressPolicy_FullMethodName     = "/atelet.WorkerSupport/GetActorEgressPolicy"
-	WorkerSupport_ReportActorCrashed_FullMethodName       = "/atelet.WorkerSupport/ReportActorCrashed"
+	WorkerSupport_MintActorCertificate_FullMethodName        = "/atelet.WorkerSupport/MintActorCertificate"
+	WorkerSupport_AcquireWorkerEpoch_FullMethodName          = "/atelet.WorkerSupport/AcquireWorkerEpoch"
+	WorkerSupport_RegisterWorker_FullMethodName              = "/atelet.WorkerSupport/RegisterWorker"
+	WorkerSupport_SetWorkerSandboxRuntimes_FullMethodName    = "/atelet.WorkerSupport/SetWorkerSandboxRuntimes"
+	WorkerSupport_RequestActorSuspend_FullMethodName         = "/atelet.WorkerSupport/RequestActorSuspend"
+	WorkerSupport_GetActorEgressPolicy_FullMethodName        = "/atelet.WorkerSupport/GetActorEgressPolicy"
+	WorkerSupport_ReportActorCrashed_FullMethodName          = "/atelet.WorkerSupport/ReportActorCrashed"
+	WorkerSupport_GetEgressProxyAuthorization_FullMethodName = "/atelet.WorkerSupport/GetEgressProxyAuthorization"
 )
 
 // WorkerSupportClient is the client API for WorkerSupport service.
@@ -88,6 +89,14 @@ type WorkerSupportClient interface {
 	// hosts died on its own, for atelet to forward to the control plane's
 	// WorkerService, which this mirrors.
 	ReportActorCrashed(ctx context.Context, in *ReportActorCrashedRequest, opts ...grpc.CallOption) (*ReportActorCrashedResponse, error)
+	// GetEgressProxyAuthorization returns the worker-for-actor JWT atunnel
+	// sends to the egress gateway as Proxy-Authorization on each CONNECT.
+	// atelet mints it through the control plane's WorkerService.MintWorkerActorJwt
+	// for the actor this worker hosts, with the gateway as the audience.
+	//
+	// The response says enabled=false when atelet is not configured to issue
+	// these tokens.
+	GetEgressProxyAuthorization(ctx context.Context, in *GetEgressProxyAuthorizationRequest, opts ...grpc.CallOption) (*GetEgressProxyAuthorizationResponse, error)
 }
 
 type workerSupportClient struct {
@@ -168,6 +177,16 @@ func (c *workerSupportClient) ReportActorCrashed(ctx context.Context, in *Report
 	return out, nil
 }
 
+func (c *workerSupportClient) GetEgressProxyAuthorization(ctx context.Context, in *GetEgressProxyAuthorizationRequest, opts ...grpc.CallOption) (*GetEgressProxyAuthorizationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetEgressProxyAuthorizationResponse)
+	err := c.cc.Invoke(ctx, WorkerSupport_GetEgressProxyAuthorization_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // WorkerSupportServer is the server API for WorkerSupport service.
 // All implementations must embed UnimplementedWorkerSupportServer
 // for forward compatibility.
@@ -214,6 +233,14 @@ type WorkerSupportServer interface {
 	// hosts died on its own, for atelet to forward to the control plane's
 	// WorkerService, which this mirrors.
 	ReportActorCrashed(context.Context, *ReportActorCrashedRequest) (*ReportActorCrashedResponse, error)
+	// GetEgressProxyAuthorization returns the worker-for-actor JWT atunnel
+	// sends to the egress gateway as Proxy-Authorization on each CONNECT.
+	// atelet mints it through the control plane's WorkerService.MintWorkerActorJwt
+	// for the actor this worker hosts, with the gateway as the audience.
+	//
+	// The response says enabled=false when atelet is not configured to issue
+	// these tokens.
+	GetEgressProxyAuthorization(context.Context, *GetEgressProxyAuthorizationRequest) (*GetEgressProxyAuthorizationResponse, error)
 	mustEmbedUnimplementedWorkerSupportServer()
 }
 
@@ -244,6 +271,9 @@ func (UnimplementedWorkerSupportServer) GetActorEgressPolicy(context.Context, *G
 }
 func (UnimplementedWorkerSupportServer) ReportActorCrashed(context.Context, *ReportActorCrashedRequest) (*ReportActorCrashedResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportActorCrashed not implemented")
+}
+func (UnimplementedWorkerSupportServer) GetEgressProxyAuthorization(context.Context, *GetEgressProxyAuthorizationRequest) (*GetEgressProxyAuthorizationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetEgressProxyAuthorization not implemented")
 }
 func (UnimplementedWorkerSupportServer) mustEmbedUnimplementedWorkerSupportServer() {}
 func (UnimplementedWorkerSupportServer) testEmbeddedByValue()                       {}
@@ -392,6 +422,24 @@ func _WorkerSupport_ReportActorCrashed_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _WorkerSupport_GetEgressProxyAuthorization_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetEgressProxyAuthorizationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerSupportServer).GetEgressProxyAuthorization(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerSupport_GetEgressProxyAuthorization_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerSupportServer).GetEgressProxyAuthorization(ctx, req.(*GetEgressProxyAuthorizationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // WorkerSupport_ServiceDesc is the grpc.ServiceDesc for WorkerSupport service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -426,6 +474,10 @@ var WorkerSupport_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportActorCrashed",
 			Handler:    _WorkerSupport_ReportActorCrashed_Handler,
+		},
+		{
+			MethodName: "GetEgressProxyAuthorization",
+			Handler:    _WorkerSupport_GetEgressProxyAuthorization_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

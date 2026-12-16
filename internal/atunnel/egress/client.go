@@ -45,6 +45,10 @@ type ClientConfig struct {
 	// DialControl, when set, runs on each gateway socket before it connects,
 	// as net.Dialer.Control does.
 	DialControl func(network, address string, c syscall.RawConn) error
+	// ProxyAuthorization, when set, returns the Proxy-Authorization value to
+	// send on each CONNECT. It is called per CONNECT, so a refreshed token
+	// applies to the next one. An error fails that CONNECT.
+	ProxyAuthorization func() (string, error)
 }
 
 // dialFunc dials a network address. It matches net.Dialer.DialContext.
@@ -88,9 +92,10 @@ func withDialer(dial dialFunc) clientOption {
 
 // Client opens actor egress streams through an mTLS-authenticated gateway.
 type Client struct {
-	gatewayAddress string
-	tlsConfig      *tls.Config
-	dialContext    dialFunc
+	gatewayAddress     string
+	tlsConfig          *tls.Config
+	dialContext        dialFunc
+	proxyAuthorization func() (string, error)
 
 	mu      sync.Mutex
 	closed  bool
@@ -125,8 +130,9 @@ func NewClient(cfg ClientConfig, opts ...clientOption) (*Client, error) {
 	}
 
 	client := &Client{
-		gatewayAddress: cfg.GatewayAddress,
-		dialContext:    (&net.Dialer{Control: cfg.DialControl}).DialContext,
+		gatewayAddress:     cfg.GatewayAddress,
+		dialContext:        (&net.Dialer{Control: cfg.DialControl}).DialContext,
+		proxyAuthorization: cfg.ProxyAuthorization,
 		tlsConfig: &tls.Config{
 			MinVersion:           tls.VersionTLS12,
 			RootCAs:              rootCAs,
@@ -170,15 +176,22 @@ func (c *Client) DialContext(ctx context.Context, destination string) (net.Conn,
 	if err := validateDestination(destination); err != nil {
 		return nil, err
 	}
+	var proxyAuthorization string
+	if c.proxyAuthorization != nil {
+		var err error
+		if proxyAuthorization, err = c.proxyAuthorization(); err != nil {
+			return nil, err
+		}
+	}
 	for {
 		h2Conn, wasVerified, h1Conn, err := c.acquireConn(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if h1Conn != nil {
-			return c.connectH1(h1Conn, destination)
+			return c.connectH1(h1Conn, destination, proxyAuthorization)
 		}
-		conn, retry, err := c.connectH2(ctx, h2Conn, wasVerified, destination)
+		conn, retry, err := c.connectH2(ctx, h2Conn, wasVerified, destination, proxyAuthorization)
 		if retry {
 			continue
 		}
@@ -458,11 +471,22 @@ func (c *Client) removeH2Conn(target *h2ClientConn) {
 	}
 }
 
-func (c *Client) connectH1(tlsConn *tls.Conn, destination string) (net.Conn, error) {
+// connectHeader is the header of a CONNECT request, with proxyAuthorization as
+// Proxy-Authorization when it is not empty.
+func connectHeader(proxyAuthorization string) http.Header {
+	header := make(http.Header)
+	if proxyAuthorization != "" {
+		header.Set("Proxy-Authorization", proxyAuthorization)
+	}
+	return header
+}
+
+func (c *Client) connectH1(tlsConn *tls.Conn, destination, proxyAuthorization string) (net.Conn, error) {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: destination},
 		Host:   destination,
+		Header: connectHeader(proxyAuthorization),
 	}
 	if err := req.Write(tlsConn); err != nil {
 		_ = tlsConn.Close()
@@ -486,7 +510,7 @@ func (c *Client) connectH1(tlsConn *tls.Conn, destination string) (net.Conn, err
 	return &bufferedConn{Conn: tlsConn, reader: reader}, nil
 }
 
-func (c *Client) connectH2(ctx context.Context, h2Conn *h2ClientConn, wasVerified bool, destination string) (net.Conn, bool, error) {
+func (c *Client) connectH2(ctx context.Context, h2Conn *h2ClientConn, wasVerified bool, destination, proxyAuthorization string) (net.Conn, bool, error) {
 	streamCtx, streamCancel := context.WithCancel(context.Background())
 	reqBody := newH2RequestBody()
 	traceCtx := httptrace.WithClientTrace(streamCtx, &httptrace.ClientTrace{
@@ -501,7 +525,7 @@ func (c *Client) connectH2(ctx context.Context, h2Conn *h2ClientConn, wasVerifie
 		Method:        http.MethodConnect,
 		URL:           &url.URL{Host: destination},
 		Host:          destination,
-		Header:        make(http.Header),
+		Header:        connectHeader(proxyAuthorization),
 		Body:          reqBody,
 		ContentLength: -1,
 	}).WithContext(traceCtx)

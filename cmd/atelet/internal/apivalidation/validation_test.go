@@ -225,6 +225,46 @@ func TestValidateMintActorCertificateRequest(t *testing.T) {
 	}
 }
 
+func TestValidateGetEgressProxyAuthorizationRequest(t *testing.T) {
+	valid := func(mutate ...func(*ateletpb.GetEgressProxyAuthorizationRequest)) *ateletpb.GetEgressProxyAuthorizationRequest {
+		r := &ateletpb.GetEgressProxyAuthorizationRequest{
+			ActorAtespace: "team-a",
+			ActorName:     "actor-1",
+			ActorUid:      "01234567-89ab-cdef-0123-456789abcdef",
+		}
+		for _, m := range mutate {
+			m(r)
+		}
+		return r
+	}
+
+	tests := []struct {
+		name string
+		obj  *ateletpb.GetEgressProxyAuthorizationRequest
+		want field.ErrorList
+	}{{
+		name: "valid",
+		obj:  valid(),
+	}, {
+		name: "missing actor_atespace",
+		obj:  valid(func(r *ateletpb.GetEgressProxyAuthorizationRequest) { r.ActorAtespace = "" }),
+		want: field.ErrorList{field.Required(field.NewPath("actor_atespace"), "")},
+	}, {
+		name: "invalid actor_name: trailing dash",
+		obj:  valid(func(r *ateletpb.GetEgressProxyAuthorizationRequest) { r.ActorName = "actor-" }),
+		want: field.ErrorList{field.Invalid(field.NewPath("actor_name"), nil, "").WithOrigin("format=k8s-short-name")},
+	}, {
+		name: "invalid actor_uid: not a uuid",
+		obj:  valid(func(r *ateletpb.GetEgressProxyAuthorizationRequest) { r.ActorUid = "not-a-uuid" }),
+		want: field.ErrorList{field.Invalid(field.NewPath("actor_uid"), nil, "").WithOrigin("format=k8s-uuid")},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertValidateErr(t, ValidateGetEgressProxyAuthorizationRequest(context.Background(), tt.obj), tt.want)
+		})
+	}
+}
+
 func TestValidateRunRequest(t *testing.T) {
 	valid := func(mutate ...func(*ateletpb.RunRequest)) *ateletpb.RunRequest {
 		r := &ateletpb.RunRequest{

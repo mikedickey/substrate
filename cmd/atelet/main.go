@@ -109,6 +109,8 @@ var (
 	ateapiAddress         = pflag.String("ateapi-address", "k8s:///api.ate-system.svc:443", "ateapi gRPC target used by the credential broker.")
 	ateapiCAFile          = pflag.String("ateapi-ca-file", "/run/servicedns.podcert.ate.dev/trust-bundle.pem", "CA bundle used to verify ateapi.")
 	ateapiServerName      = pflag.String("ateapi-server-name", "api.ate-system.svc", "DNS name expected on the ateapi certificate.")
+	// Off by default: without it atunnel sends no Proxy-Authorization.
+	egressProxyAuthorization = pflag.Bool("egress-proxy-authorization", false, "Give atunnel a worker-for-actor JWT for each actor's egress gateway, sent on CONNECT as Proxy-Authorization.")
 
 	// The kubelet already knows how to authenticate to its node's cloud
 	// registry, via an exec plugin the node ships. Pointing atelet at the same
@@ -539,8 +541,11 @@ func main() {
 	workerFacingSrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(workerFacingTLS)))
 
 	ateletpb.RegisterWorkerSupportServer(workerFacingSrv, &workerSupportServer{
-		workers: workerService,
-		control: ateapi.NewControlClient(ateapiConn),
+		workers:                  workerService,
+		control:                  ateapi.NewControlClient(ateapiConn),
+		egressProxyAuthorization: *egressProxyAuthorization,
+		actorHosts:               &wmService.actorHosts,
+		jwts:                     wmService.workerActorJWTs,
 	})
 	go func() {
 		if err := workerFacingSrv.Serve(workerFacingLis); err != nil {
@@ -749,6 +754,8 @@ type Atelet struct {
 	actorLocks actorlock.Locks
 	// workerActorJWTs mints the JWT every snapshot transfer carries.
 	workerActorJWTs *workerActorJWTs
+	// actorHosts records the worker and egress gateway of each running actor.
+	actorHosts actorHosts
 
 	// restoreFailures counts each actor's consecutive retryable worker restore
 	// failures, so a restore that can never succeed stops being retried (see
@@ -874,6 +881,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}()
 
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.actorHosts.remove(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -925,6 +933,8 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	// Tell worker to start the workload. gVisor uses RunscPath; the micro-VM
 	// runtime uses the full RuntimeAssetPaths set.
 	workerCalled = true
+	// The worker asks atelet about the actor while it starts it.
+	s.actorHosts.set(actorUID, actorHost{ref: actorRef, workerPodUID: req.GetWorkerPodUid(), gatewayAddress: req.GetEgressGateway().GetAddress()})
 	workerResp, err := client.RunWorkload(ctx, &ateworkerpb.RunWorkloadRequest{
 		ActivationUid:         req.GetActivationUid(),
 		Atespace:              actorRef.Atespace,
@@ -940,6 +950,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 		Resources:             toAteworkerResources(req.GetResources()),
 	})
 	if err != nil {
+		s.actorHosts.remove(actorUID)
 		return nil, workerCallError("RunWorkload", err)
 	}
 
@@ -1134,6 +1145,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	}
 
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.actorHosts.remove(actorUID)
 
 	sandboxRec.SnapshotFiles, sandboxRec.DataSnapshotFiles, err = checkpointSnapshotFiles(resp, shouldHaveSnapshots(req))
 	if err != nil {
@@ -1700,6 +1712,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// Canceled so ate-api-server retries instead of crashing the actor. A
 	// failure here points at atelet or the node's disk, not the actor.
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.actorHosts.remove(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -1882,6 +1895,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// this call as "Actor restore phases".
 	tWorker := time.Now()
 	workerCalled = true
+	s.actorHosts.set(actorUID, actorHost{ref: actorRef, workerPodUID: req.GetWorkerPodUid(), gatewayAddress: req.GetEgressGateway().GetAddress()})
 	workerResp, err := client.RestoreWorkload(ctx, &ateworkerpb.RestoreWorkloadRequest{
 		ActivationUid:         req.GetActivationUid(),
 		Atespace:              actorRef.Atespace,
@@ -1900,6 +1914,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	})
 	dWorker = time.Since(tWorker)
 	if err != nil {
+		s.actorHosts.remove(actorUID)
 		return nil, s.boundRetryableRestoreError(actorUID, req.GetSnapshot().GetSnapshotUuid(), workerRestoreError(ctx, err))
 	}
 
@@ -2069,6 +2084,7 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 
 	// Deregister after teardown succeeds
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.actorHosts.remove(actorUID)
 
 	// Unmount external volumes
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {

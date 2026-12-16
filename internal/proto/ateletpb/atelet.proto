@@ -68,6 +68,15 @@ service WorkerSupport {
   // hosts died on its own, for atelet to forward to the control plane's
   // WorkerService, which this mirrors.
   rpc ReportActorCrashed(ReportActorCrashedRequest) returns (ReportActorCrashedResponse) {}
+
+  // GetEgressProxyAuthorization returns the worker-for-actor JWT atunnel
+  // sends to the egress gateway as Proxy-Authorization on each CONNECT.
+  // atelet mints it through the control plane's WorkerService.MintWorkerActorJwt
+  // for the actor this worker hosts, with the gateway as the audience.
+  //
+  // The response says enabled=false when atelet is not configured to issue
+  // these tokens.
+  rpc GetEgressProxyAuthorization(GetEgressProxyAuthorizationRequest) returns (GetEgressProxyAuthorizationResponse) {}
 }
 
 message AcquireWorkerEpochRequest {
@@ -468,6 +477,37 @@ message MintActorCertificateRequest {
 message MintActorCertificateResponse {
   // DER-encoded leaf followed by any intermediate certificates.
   repeated bytes actor_certificates = 1;
+}
+
+message GetEgressProxyAuthorizationRequest {
+  // The actor the calling worker is hosting.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string actor_atespace = 1;
+
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string actor_name = 2;
+
+  // The UID of the actor --- used to guard against deletion and recreation of
+  // an actor with the same name.
+  //
+  // +k8s:required
+  // +k8s:format=k8s-uuid
+  string actor_uid = 3;
+}
+
+message GetEgressProxyAuthorizationResponse {
+  // Whether atelet issues egress proxy authorization. When false, token and
+  // expire_time are unset and atunnel sends no Proxy-Authorization header.
+  bool enabled = 1;
+
+  // The worker-for-actor JWT, bound to the actor's egress gateway.
+  string token = 2 [ debug_redact = true ];
+
+  // When the token expires.
+  google.protobuf.Timestamp expire_time = 3;
 }
 
 // Atelet allows ate-apiserver to issue control calls to the atelet.

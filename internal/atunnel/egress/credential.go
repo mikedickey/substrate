@@ -46,6 +46,10 @@ type BrokerCertificateSource struct {
 
 	mu          sync.RWMutex
 	certificate *tls.Certificate
+	// proxyAuthorization is the egress gateway token from the last mint, and
+	// when it expires.
+	proxyAuthorization       string
+	proxyAuthorizationExpiry time.Time
 }
 
 // BrokerConfig configures the node-local atelet credential broker client.
@@ -116,17 +120,25 @@ func (s *BrokerCertificateSource) MintWorkerCertificate(ctx context.Context) (ti
 	if err != nil {
 		return time.Time{}, fmt.Errorf("egress: create actor CSR: %w", err)
 	}
+	return retryUnavailable(ctx, func() (time.Time, error) { return s.mintOnce(ctx, csr) })
+}
+
+// retryUnavailable runs mint up to mintAttempts times, backing off between
+// attempts, for as long as it fails with Unavailable.
+func retryUnavailable[T any](ctx context.Context, mint func() (T, error)) (T, error) {
 	for attempt := 1; ; attempt++ {
-		expiresAt, err := s.mintOnce(ctx, csr)
+		v, err := mint()
 		if err == nil {
-			return expiresAt, nil
+			return v, nil
 		}
 		if attempt >= mintAttempts || status.Code(err) != codes.Unavailable {
-			return time.Time{}, err
+			var zero T
+			return zero, err
 		}
 		select {
 		case <-ctx.Done():
-			return time.Time{}, err
+			var zero T
+			return zero, err
 		case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
 		}
 	}
@@ -191,4 +203,60 @@ func (s *BrokerCertificateSource) GetClientCertificate(*tls.CertificateRequestIn
 		return nil, fmt.Errorf("egress: no valid actor certificate")
 	}
 	return s.certificate, nil
+}
+
+// MintProxyAuthorization fetches the egress gateway token from atelet and
+// installs it. enabled is false when atelet is not configured to issue one,
+// and nothing is installed. Retries as MintWorkerCertificate does.
+func (s *BrokerCertificateSource) MintProxyAuthorization(ctx context.Context) (enabled bool, expiresAt time.Time, err error) {
+	type minted struct {
+		enabled   bool
+		expiresAt time.Time
+	}
+	m, err := retryUnavailable(ctx, func() (minted, error) {
+		enabled, expiresAt, err := s.mintProxyAuthorizationOnce(ctx)
+		return minted{enabled, expiresAt}, err
+	})
+	return m.enabled, m.expiresAt, err
+}
+
+// mintProxyAuthorizationOnce is one connection to the credential broker and
+// one request over it.
+func (s *BrokerCertificateSource) mintProxyAuthorizationOnce(ctx context.Context) (bool, time.Time, error) {
+	conn, err := ateletdial.Dial(s.socketPath, s.tlsConfig)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	defer conn.Close()
+	resp, err := ateletpb.NewWorkerSupportClient(conn).GetEgressProxyAuthorization(ctx, &ateletpb.GetEgressProxyAuthorizationRequest{
+		ActorAtespace: s.actorAtespace,
+		ActorName:     s.actorName,
+		ActorUid:      s.actorUID,
+	})
+	if err != nil {
+		return false, time.Time{}, fmt.Errorf("egress: get egress proxy authorization: %w", err)
+	}
+	if !resp.GetEnabled() {
+		return false, time.Time{}, nil
+	}
+	expiresAt := resp.GetExpireTime().AsTime()
+	if resp.GetToken() == "" || !expiresAt.After(time.Now()) {
+		return false, time.Time{}, fmt.Errorf("egress: credential broker returned an unusable egress proxy authorization")
+	}
+	s.mu.Lock()
+	s.proxyAuthorization = resp.GetToken()
+	s.proxyAuthorizationExpiry = expiresAt
+	s.mu.Unlock()
+	return true, expiresAt, nil
+}
+
+// ProxyAuthorization returns the Proxy-Authorization header value for the
+// egress gateway CONNECT, and refuses to use the token after expiry.
+func (s *BrokerCertificateSource) ProxyAuthorization() (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.proxyAuthorization == "" || !s.proxyAuthorizationExpiry.After(time.Now()) {
+		return "", fmt.Errorf("egress: no valid egress proxy authorization")
+	}
+	return "Bearer " + s.proxyAuthorization, nil
 }

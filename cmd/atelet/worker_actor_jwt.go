@@ -46,9 +46,16 @@ type cachedWorkerActorJWT struct {
 	expiry time.Time
 }
 
+// workerActorJWTKey is a cache entry's key. The audience is part of it so a JWT
+// minted for one relying party is never served for another.
+type workerActorJWTKey struct {
+	actorUID, audience string
+}
+
 // workerActorJWTs mints worker-for-actor JWTs through ate-api-server and caches
-// them per actor UID. The node plugin trades one for storage credentials
-// scoped to the actor, so atelet sends one with every snapshot transfer.
+// them per actor UID and audience. The node plugin trades one for storage
+// credentials scoped to the actor, so atelet sends one with every snapshot
+// transfer.
 type workerActorJWTs struct {
 	workers ateapi.WorkerServiceClient
 	now     func() time.Time
@@ -59,10 +66,35 @@ func newWorkerActorJWTs(workers ateapi.WorkerServiceClient) *workerActorJWTs {
 	return &workerActorJWTs{workers: workers, now: time.Now, cache: lru.New(workerActorJWTCacheSize)}
 }
 
-// get returns a JWT for the actor. The cache serves it while more than
-// workerActorJWTRefreshMargin remains, otherwise ate-api-server mints a new
-// one. A mint failure comes back as a gRPC status with the code a plugin
-// failure would carry, so the transfer helpers handle both the same way:
+// mint returns a JWT for the actor with the given audience. The cache serves it
+// while more than minRemaining of its life is left, otherwise ate-api-server
+// mints a new one. Errors are ate-api-server's, as it gave them.
+func (j *workerActorJWTs) mint(ctx context.Context, actor actorRef, audience string, minRemaining time.Duration) (cachedWorkerActorJWT, error) {
+	key := workerActorJWTKey{actorUID: actor.uid, audience: audience}
+	if v, ok := j.cache.Get(key); ok {
+		if c := v.(cachedWorkerActorJWT); c.expiry.Sub(j.now()) > minRemaining {
+			return c, nil
+		}
+	}
+	resp, err := j.workers.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
+		Actor:     &ateapi.ObjectRef{Atespace: actor.atespace, Name: actor.name},
+		ActorUid:  actor.uid,
+		Audiences: []string{audience},
+	})
+	if err != nil {
+		return cachedWorkerActorJWT{}, err
+	}
+	if resp.GetActorJwt() == "" {
+		return cachedWorkerActorJWT{}, status.Errorf(codes.Internal, "ate-api-server minted an empty actor JWT for %s/%s", actor.atespace, actor.name)
+	}
+	c := cachedWorkerActorJWT{jwt: resp.GetActorJwt(), expiry: resp.GetExpireTime().AsTime()}
+	j.cache.Add(key, c)
+	return c, nil
+}
+
+// get returns the JWT a snapshot transfer for the actor carries. A mint
+// failure comes back as a gRPC status with the code a plugin failure would
+// carry, so the transfer helpers handle both the same way:
 //   - Unavailable: ate-api-server could not be reached. Kept, so the callers
 //     that retry a transfer do.
 //   - FailedPrecondition: the actor is not this node's to transfer for, which
@@ -70,18 +102,10 @@ func newWorkerActorJWTs(workers ateapi.WorkerServiceClient) *workerActorJWTs {
 //     NotFound from a transfer as a missing snapshot object.
 //   - Internal: anything else, including an empty JWT in the response.
 func (j *workerActorJWTs) get(ctx context.Context, actor actorRef) (string, error) {
-	if v, ok := j.cache.Get(actor.uid); ok {
-		if c := v.(cachedWorkerActorJWT); c.expiry.Sub(j.now()) > workerActorJWTRefreshMargin {
-			return c.jwt, nil
-		}
-	}
-	resp, err := j.workers.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
-		Actor:     &ateapi.ObjectRef{Atespace: actor.atespace, Name: actor.name},
-		ActorUid:  actor.uid,
-		Audiences: []string{actorauthz.Audience},
-	})
+	c, err := j.mint(ctx, actor, actorauthz.Audience, workerActorJWTRefreshMargin)
 	switch status.Code(err) {
 	case codes.OK:
+		return c.jwt, nil
 	case codes.Unavailable:
 		return "", status.Errorf(codes.Unavailable, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
 	case codes.NotFound, codes.Aborted:
@@ -89,11 +113,6 @@ func (j *workerActorJWTs) get(ctx context.Context, actor actorRef) (string, erro
 	default:
 		return "", status.Errorf(codes.Internal, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
 	}
-	if resp.GetActorJwt() == "" {
-		return "", status.Errorf(codes.Internal, "ate-api-server minted an empty actor JWT for %s/%s", actor.atespace, actor.name)
-	}
-	j.cache.Add(actor.uid, cachedWorkerActorJWT{jwt: resp.GetActorJwt(), expiry: resp.GetExpireTime().AsTime()})
-	return resp.GetActorJwt(), nil
 }
 
 // workerActorJWT is the JWT a transfer for actor carries.

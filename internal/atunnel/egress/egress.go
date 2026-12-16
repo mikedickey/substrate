@@ -39,6 +39,16 @@ type actorCertificateSource interface {
 	MintWorkerCertificate(context.Context) (time.Time, error)
 }
 
+// proxyAuthorizationSource fetches the token the actor's tunnels send to the
+// gateway as Proxy-Authorization, and keeps the latest for its Client.
+type proxyAuthorizationSource interface {
+	MintProxyAuthorization(context.Context) (enabled bool, expiresAt time.Time, err error)
+}
+
+// errProxyAuthorizationDisabled is a refresh answered with enabled=false: atelet
+// no longer issues tokens, so none will replace the one in use.
+var errProxyAuthorizationDisabled = status.Error(codes.FailedPrecondition, "egress: atelet no longer issues egress proxy authorization")
+
 // originalDestinationFunc returns the address that a transparently intercepted
 // connection originally targeted.
 type originalDestinationFunc func(net.Conn) (string, error)
@@ -65,6 +75,11 @@ type activation struct {
 	dialer            tunnelDialer
 	certificateSource actorCertificateSource
 	expiresAt         time.Time
+	// proxyAuth is nil when the actor's CONNECTs carry no Proxy-Authorization.
+	// Otherwise proxyAuthExpiresAt is when its token expires, and new tunnels
+	// are refused from then until a refresh replaces it.
+	proxyAuth          proxyAuthorizationSource
+	proxyAuthExpiresAt time.Time
 
 	// ctx scopes certificate renewal and every tunnel opened by this activation. wg
 	// lets Deactivate wait until both renewal and tunnel forwarding have exited.
@@ -75,6 +90,19 @@ type activation struct {
 
 // Option customizes a Proxy.
 type Option func(*Proxy)
+
+// ActivateOption customizes one activation.
+type ActivateOption func(*activation)
+
+// WithProxyAuthorization has the activation refresh the actor's egress
+// gateway token through source, starting from the one that expires at
+// expiresAt. Without a valid token, new tunnels are refused.
+func WithProxyAuthorization(source proxyAuthorizationSource, expiresAt time.Time) ActivateOption {
+	return func(a *activation) {
+		a.proxyAuth = source
+		a.proxyAuthExpiresAt = expiresAt
+	}
+}
 
 // WithConfigureAcceptedSock sets the hook that configures every socket the
 // egress accepts, before it is proxied. A socket the hook fails on is closed.
@@ -160,7 +188,7 @@ func (e *Proxy) serve(ctx context.Context, listener net.Listener, active *activa
 }
 
 // Activate enables the actor's egress and certificate renewal until deactivation.
-func (e *Proxy) Activate(actorUID string, dialer tunnelDialer, certificateSource actorCertificateSource, expiresAt time.Time) error {
+func (e *Proxy) Activate(actorUID string, dialer tunnelDialer, certificateSource actorCertificateSource, expiresAt time.Time, opts ...ActivateOption) error {
 	if actorUID == "" {
 		return fmt.Errorf("egress: actor UID is required")
 	}
@@ -173,6 +201,13 @@ func (e *Proxy) Activate(actorUID string, dialer tunnelDialer, certificateSource
 	if !expiresAt.After(time.Now()) {
 		return fmt.Errorf("egress: valid actor certificate is required")
 	}
+	var withOpts activation
+	for _, opt := range opts {
+		opt(&withOpts)
+	}
+	if withOpts.proxyAuth != nil && !withOpts.proxyAuthExpiresAt.After(time.Now()) {
+		return fmt.Errorf("egress: valid egress proxy authorization is required")
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	active := e.activationLocked(actorUID)
@@ -182,9 +217,67 @@ func (e *Proxy) Activate(actorUID string, dialer tunnelDialer, certificateSource
 	active.dialer = dialer
 	active.certificateSource = certificateSource
 	active.expiresAt = expiresAt
+	active.proxyAuth = withOpts.proxyAuth
+	active.proxyAuthExpiresAt = withOpts.proxyAuthExpiresAt
 	active.wg.Add(1)
 	go e.renew(active, expiresAt)
+	if active.proxyAuth != nil {
+		active.wg.Add(1)
+		go e.refreshProxyAuthorization(active, active.proxyAuthExpiresAt)
+	}
 	return nil
+}
+
+// refreshProxyAuthorization replaces the actor's egress gateway token at half
+// of its remaining life. A failed refresh is retried until the token expires
+// and after, so egress recovers without reactivation. A refresh atelet denies
+// ends the loop, and new tunnels are refused.
+func (e *Proxy) refreshProxyAuthorization(active *activation, expiresAt time.Time) {
+	defer active.wg.Done()
+	delay := time.Until(expiresAt) / 2
+	expired := false
+	for waitForRenewal(active.ctx, delay) {
+		if !expiresAt.After(time.Now()) && !expired {
+			slog.WarnContext(active.ctx, "Atunnel egress proxy authorization expired; blocking new egress connections",
+				slog.Time("expiredAt", expiresAt))
+			expired = true
+		}
+		enabled, nextExpiry, err := active.proxyAuth.MintProxyAuthorization(active.ctx)
+		if err == nil && !enabled {
+			err = errProxyAuthorizationDisabled
+		}
+		if err != nil {
+			switch status.Code(err) {
+			case codes.Aborted, codes.FailedPrecondition, codes.PermissionDenied, codes.NotFound:
+				// No retry will fix these: the worker runs an out-of-date
+				// actor, or atelet does not know the actor or issue tokens.
+				e.mu.Lock()
+				active.proxyAuthExpiresAt = time.Time{}
+				e.mu.Unlock()
+				slog.WarnContext(active.ctx, "Atunnel egress proxy authorization refresh was denied; blocking new egress connections",
+					slog.Any("err", err))
+				return
+			}
+			slog.WarnContext(active.ctx, "Atunnel failed to refresh egress proxy authorization", slog.Any("err", err))
+			delay = retryAfter(expiresAt)
+			continue
+		}
+		e.mu.Lock()
+		// Same rule as renew: check cancellation under the lock Deactivate takes.
+		if active.ctx.Err() != nil {
+			e.mu.Unlock()
+			return
+		}
+		active.proxyAuthExpiresAt = nextExpiry
+		e.mu.Unlock()
+		if expired {
+			slog.InfoContext(active.ctx, "Atunnel egress proxy authorization refreshed; allowing new egress connections",
+				slog.Time("expiresAt", nextExpiry))
+			expired = false
+		}
+		expiresAt = nextExpiry
+		delay = time.Until(expiresAt) / 2
+	}
 }
 
 func (e *Proxy) renew(active *activation, expiresAt time.Time) {
@@ -321,6 +414,15 @@ func (e *Proxy) handle(downstream net.Conn, active *activation) {
 		e.mu.Unlock()
 		// renew logs the expiry or the denied renewal once at Warn.
 		slog.DebugContext(active.ctx, "atunnel dropped an egress connection: actor has no valid certificate",
+			slog.String("actorUID", active.actorUID))
+		_ = downstream.Close()
+		return
+	}
+	if active.proxyAuth != nil && time.Now().Compare(active.proxyAuthExpiresAt) >= 0 {
+		// Like an expired certificate, this blocks only new tunnels.
+		e.mu.Unlock()
+		// refreshProxyAuthorization logs the expiry or the denied refresh once at Warn.
+		slog.DebugContext(active.ctx, "atunnel dropped an egress connection: actor has no valid egress proxy authorization",
 			slog.String("actorUID", active.actorUID))
 		_ = downstream.Close()
 		return

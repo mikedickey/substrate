@@ -19,7 +19,10 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
+	"strings"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/atelet/internal/apivalidation"
@@ -30,12 +33,20 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type workerSupportServer struct {
 	ateletpb.UnimplementedWorkerSupportServer
 	workers ateapi.WorkerServiceClient
 	control ateapi.ControlClient
+
+	// egressProxyAuthorization is the --egress-proxy-authorization flag.
+	egressProxyAuthorization bool
+	// actorHosts says which worker runs each actor, and its egress gateway.
+	actorHosts *actorHosts
+	// jwts mints the egress proxy authorization JWTs.
+	jwts *workerActorJWTs
 }
 
 func (b *workerSupportServer) MintActorCertificate(ctx context.Context, req *ateletpb.MintActorCertificateRequest) (*ateletpb.MintActorCertificateResponse, error) {
@@ -67,6 +78,78 @@ func (b *workerSupportServer) MintActorCertificate(ctx context.Context, req *ate
 		return nil, fmt.Errorf("mint actor certificate: %w", err)
 	}
 	return &ateletpb.MintActorCertificateResponse{ActorCertificates: resp.GetActorCertificates()}, nil
+}
+
+// egressProxyJWTMinRemaining is the least life a cached egress proxy JWT must
+// have to be served again. atunnel asks for a new token at half of the 1 h
+// lifetime, so a token older than that is replaced.
+const egressProxyJWTMinRemaining = 45 * time.Minute
+
+// GetEgressProxyAuthorization mints the worker-for-actor JWT atunnel sends to
+// the egress gateway as Proxy-Authorization. It answers enabled=false unless
+// --egress-proxy-authorization is set.
+func (s *workerSupportServer) GetEgressProxyAuthorization(ctx context.Context, req *ateletpb.GetEgressProxyAuthorizationRequest) (*ateletpb.GetEgressProxyAuthorizationResponse, error) {
+	workerIdentity, err := authenticatedWorkerIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if errs := apivalidation.ValidateGetEgressProxyAuthorizationRequest(ctx, req); len(errs) > 0 {
+		return nil, resources.ToGRPCStatusError(errs)
+	}
+	if !s.egressProxyAuthorization {
+		return &ateletpb.GetEgressProxyAuthorizationResponse{}, nil
+	}
+
+	// ate-api-server checks that this node hosts the actor, not which worker
+	// on the node does. Only the worker atelet started the actor on gets a
+	// token for it.
+	actor := actorRef{atespace: req.GetActorAtespace(), name: req.GetActorName(), uid: req.GetActorUid()}
+	host, ok := s.actorHosts.get(actor.uid)
+	if !ok || host.workerPodUID != workerIdentity.PodUID ||
+		host.ref != (resources.ActorRef{Atespace: actor.atespace, Name: actor.name}) {
+		return nil, status.Error(codes.NotFound, "actor not found on this worker")
+	}
+	if host.gatewayAddress == "" {
+		return nil, status.Error(codes.FailedPrecondition, "actor has no egress gateway")
+	}
+	audience, err := egressGatewayAudience(host.gatewayAddress)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "egress gateway audience: %v", err)
+	}
+
+	minted, err := s.jwts.mint(ctx, actor, audience, egressProxyJWTMinRemaining)
+	if err != nil {
+		return nil, err
+	}
+	slog.InfoContext(ctx, "Issued egress proxy authorization",
+		slog.String("pod_uid", workerIdentity.PodUID),
+		slog.String("actor_atespace", actor.atespace),
+		slog.String("actor_name", actor.name),
+		slog.String("actor_uid", actor.uid),
+		slog.String("audience", audience),
+		slog.Time("expire_time", minted.expiry))
+	return &ateletpb.GetEgressProxyAuthorizationResponse{
+		Enabled:    true,
+		Token:      minted.jwt,
+		ExpireTime: timestamppb.New(minted.expiry),
+	}, nil
+}
+
+// egressGatewayAudience is the JWT audience for the egress gateway at address,
+// a host:port. The port is dropped, and the host lowercased.
+func egressGatewayAudience(address string) (string, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", err
+	}
+	if host == "" {
+		return "", fmt.Errorf("address %q has no host", address)
+	}
+	host = strings.ToLower(host)
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "egress-gateway://" + host, nil
 }
 
 func authenticatedWorkerIdentity(ctx context.Context) (*substratex509.PodIdentity, error) {

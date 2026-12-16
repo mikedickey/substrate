@@ -80,6 +80,9 @@ func TestClientDialContext(t *testing.T) {
 	if got := gotRequest.Header.Get("Authorization"); got != "" {
 		t.Errorf("Authorization = %q, want empty", got)
 	}
+	if got := gotRequest.Header.Get("Proxy-Authorization"); got != "" {
+		t.Errorf("Proxy-Authorization = %q, want empty without ProxyAuthorization", got)
+	}
 
 	buffered := make([]byte, len("hello"))
 	if _, err := io.ReadFull(conn, buffered); err != nil {
@@ -90,6 +93,83 @@ func TestClientDialContext(t *testing.T) {
 	}
 	if _, err := io.WriteString(conn, "ping"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientDialContextSendsProxyAuthorizationHTTP1(t *testing.T) {
+	ca := newTestCA(t)
+	request := make(chan *http.Request, 1)
+	gatewayAddress := serveTestConnectGateway(t, ca, func(conn net.Conn, req *http.Request) {
+		request <- req
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	})
+	client := newTestClientConfig(t, ca, func(cfg *ClientConfig) {
+		cfg.ProxyAuthorization = func() (string, error) { return "Bearer token-1", nil }
+	}, withDialer(dialFixedAddress(gatewayAddress)))
+
+	conn, err := client.DialContext(context.Background(), "192.0.2.10:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := receiveWithin(t, request, "CONNECT request").Header.Get("Proxy-Authorization"); got != "Bearer token-1" {
+		t.Errorf("Proxy-Authorization = %q, want Bearer token-1", got)
+	}
+}
+
+func TestClientDialContextSendsProxyAuthorizationHTTP2(t *testing.T) {
+	ca := newTestCA(t)
+	requests := make(chan string, 2)
+	gatewayAddress, _ := serveTestH2ConnectGateway(t, ca, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Header.Get("Proxy-Authorization")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = io.Copy(w, r.Body)
+	}))
+	var token atomic.Value
+	token.Store("Bearer token-1")
+	var tcpDials atomic.Int32
+	client := newTestClientConfig(t, ca, func(cfg *ClientConfig) {
+		cfg.ProxyAuthorization = func() (string, error) { return token.Load().(string), nil }
+	}, withDialer(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		tcpDials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, gatewayAddress)
+	}))
+
+	for _, want := range []string{"Bearer token-1", "Bearer token-2"} {
+		token.Store(want)
+		conn, err := client.DialContext(context.Background(), "192.0.2.10:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if got := receiveWithin(t, requests, "CONNECT request"); got != want {
+			t.Errorf("Proxy-Authorization = %q, want %q", got, want)
+		}
+	}
+	if dials := tcpDials.Load(); dials != 1 {
+		t.Errorf("tcpDials = %d, want the second CONNECT on the first's HTTP/2 connection", dials)
+	}
+}
+
+func TestClientDialContextFailsWithoutProxyAuthorization(t *testing.T) {
+	ca := newTestCA(t)
+	var tcpDials atomic.Int32
+	errNoToken := errors.New("no token")
+	client := newTestClientConfig(t, ca, func(cfg *ClientConfig) {
+		cfg.ProxyAuthorization = func() (string, error) { return "", errNoToken }
+	}, withDialer(func(context.Context, string, string) (net.Conn, error) {
+		tcpDials.Add(1)
+		return nil, errors.New("unexpected dial")
+	}))
+
+	if _, err := client.DialContext(context.Background(), "192.0.2.10:443"); !errors.Is(err, errNoToken) {
+		t.Fatalf("DialContext error = %v, want %v", err, errNoToken)
+	}
+	if dials := tcpDials.Load(); dials != 0 {
+		t.Errorf("tcpDials = %d, want the gateway not dialed without a token", dials)
 	}
 }
 
@@ -154,6 +234,9 @@ func TestClientDialContextHTTP2(t *testing.T) {
 	}
 	if got := gotRequest.Header.Get("Authorization"); got != "" {
 		t.Errorf("Authorization = %q, want empty", got)
+	}
+	if got := gotRequest.Header.Get("Proxy-Authorization"); got != "" {
+		t.Errorf("Proxy-Authorization = %q, want empty without ProxyAuthorization", got)
 	}
 
 	hello := make([]byte, len("hello"))
@@ -727,6 +810,12 @@ func dialFixedAddress(address string) dialFunc {
 
 func newTestClient(t *testing.T, ca *testCA, opts ...clientOption) *Client {
 	t.Helper()
+	return newTestClientConfig(t, ca, nil, opts...)
+}
+
+// newTestClientConfig is newTestClient with a hook to change the ClientConfig.
+func newTestClientConfig(t *testing.T, ca *testCA, mutate func(*ClientConfig), opts ...clientOption) *Client {
+	t.Helper()
 	dir := t.TempDir()
 	trustPath := filepath.Join(dir, "trust.pem")
 	certificate := ca.issue(t,
@@ -736,12 +825,16 @@ func newTestClient(t *testing.T, ca *testCA, opts ...clientOption) *Client {
 	if err := os.WriteFile(trustPath, ca.certPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	client, err := NewClient(ClientConfig{
+	cfg := ClientConfig{
 		GatewayAddress:       "127.0.0.1:1",
 		ServerName:           "egress.test",
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &certificate, nil },
 		TrustBundlePath:      trustPath,
-	}, opts...)
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	client, err := NewClient(cfg, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}

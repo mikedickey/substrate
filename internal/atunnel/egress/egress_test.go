@@ -699,3 +699,144 @@ func (c *closeNotifyingConn) Close() error {
 	c.once.Do(func() { close(c.closed) })
 	return err
 }
+
+type fakeProxyAuthorizationSource struct {
+	expiresAt time.Time
+	// disabled answers enabled=false.
+	disabled bool
+	err      error
+	called   chan<- struct{}
+}
+
+func (s fakeProxyAuthorizationSource) MintProxyAuthorization(context.Context) (bool, time.Time, error) {
+	if s.called != nil {
+		select {
+		case s.called <- struct{}{}:
+		default:
+		}
+	}
+	if s.err != nil {
+		return false, time.Time{}, s.err
+	}
+	return !s.disabled, s.expiresAt, nil
+}
+
+// activateWithProxyAuthorization activates the actor with an hour-long
+// certificate and a token that expires at tokenExpiresAt, refreshed by source.
+func activateWithProxyAuthorization(t *testing.T, dialer tunnelDialer, source proxyAuthorizationSource, tokenExpiresAt time.Time) *Proxy {
+	t.Helper()
+	egress, err := New(func(net.Conn) (string, error) { return "192.0.2.10:443", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificates := fakeActorCertificateSource{expiresAt: time.Now().Add(time.Hour)}
+	if err := egress.Activate(testActorUID, dialer, certificates, time.Now().Add(time.Hour), WithProxyAuthorization(source, tokenExpiresAt)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = egress.Deactivate(context.Background(), testActorUID) })
+	return egress
+}
+
+func proxyAuthExpiresAt(egress *Proxy) time.Time {
+	egress.mu.Lock()
+	defer egress.mu.Unlock()
+	return egress.active[testActorUID].proxyAuthExpiresAt
+}
+
+// waitUntil polls cond for up to a second.
+func waitUntil(t *testing.T, description string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestEgressActivateRequiresValidProxyAuthorization(t *testing.T) {
+	egress, err := New(func(net.Conn) (string, error) { return "", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = egress.Activate(testActorUID, tunnelDialerFunc(func(context.Context, string) (net.Conn, error) { return nil, nil }),
+		fakeActorCertificateSource{}, time.Now().Add(time.Hour),
+		WithProxyAuthorization(fakeProxyAuthorizationSource{}, time.Now().Add(-time.Second)))
+	if err == nil {
+		t.Fatal("Activate accepted an expired egress proxy authorization")
+	}
+}
+
+func TestEgressRefreshesProxyAuthorization(t *testing.T) {
+	refreshed := make(chan struct{}, 1)
+	renewedExpiry := time.Now().Add(time.Hour)
+	egress := activateWithProxyAuthorization(t,
+		tunnelDialerFunc(func(context.Context, string) (net.Conn, error) { return nil, errors.New("unused") }),
+		fakeProxyAuthorizationSource{expiresAt: renewedExpiry, called: refreshed},
+		time.Now().Add(80*time.Millisecond))
+
+	receiveWithin(t, refreshed, "the egress proxy authorization refresh")
+	waitUntil(t, "the refreshed expiry to be installed", func() bool { return proxyAuthExpiresAt(egress).Equal(renewedExpiry) })
+}
+
+func TestEgressRefusesNewTunnelsOnceProxyAuthorizationExpires(t *testing.T) {
+	upstreamProxy, upstreamGateway := net.Pipe()
+	defer upstreamGateway.Close()
+	var dials atomic.Int32
+	dialer := tunnelDialerFunc(func(context.Context, string) (net.Conn, error) {
+		dials.Add(1)
+		return upstreamProxy, nil
+	})
+	tokenExpiry := time.Now().Add(50 * time.Millisecond)
+	egress := activateWithProxyAuthorization(t, dialer, fakeProxyAuthorizationSource{err: status.Error(codes.Unavailable, "atelet is restarting")}, tokenExpiry)
+
+	// A tunnel opened with a valid token.
+	actor, proxy := net.Pipe()
+	defer actor.Close()
+	egress.handle(proxy, egress.active[testActorUID])
+	waitUntil(t, "the first tunnel to dial", func() bool { return dials.Load() == 1 })
+
+	waitUntil(t, "the token to expire", func() bool { return time.Now().After(tokenExpiry) })
+	go func() { _, _ = actor.Write([]byte("still-open")) }()
+	buf := make([]byte, len("still-open"))
+	if _, err := io.ReadFull(upstreamGateway, buf); err != nil {
+		t.Fatalf("established tunnel closed after the token expired: %v", err)
+	}
+
+	newActor, newProxy := net.Pipe()
+	defer newActor.Close()
+	if err := newActor.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	egress.handle(newProxy, egress.active[testActorUID])
+	if _, err := newActor.Read(make([]byte, 1)); err == nil {
+		t.Fatal("new tunnel admitted after the token expired")
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials = %d after the token expired, want 1", got)
+	}
+}
+
+func TestEgressStopsAfterTerminalProxyAuthorizationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source fakeProxyAuthorizationSource
+	}{
+		{"Aborted", fakeProxyAuthorizationSource{err: status.Error(codes.Aborted, "stale activation")}},
+		{"FailedPrecondition", fakeProxyAuthorizationSource{err: status.Error(codes.FailedPrecondition, "no egress gateway")}},
+		{"PermissionDenied", fakeProxyAuthorizationSource{err: status.Error(codes.PermissionDenied, "denied")}},
+		{"NotFound", fakeProxyAuthorizationSource{err: status.Error(codes.NotFound, "actor not found on this worker")}},
+		{"disabled", fakeProxyAuthorizationSource{disabled: true, expiresAt: time.Now().Add(time.Hour)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The refresh is due at half-life, 40ms out. A denial zeroes the expiry.
+			egress := activateWithProxyAuthorization(t,
+				tunnelDialerFunc(func(context.Context, string) (net.Conn, error) {
+					t.Error("dialed after the refresh was denied")
+					return nil, errors.New("unused")
+				}), tc.source, time.Now().Add(80*time.Millisecond))
+			waitUntil(t, "the denied refresh to block new egress", func() bool { return proxyAuthExpiresAt(egress).IsZero() })
+		})
+	}
+}

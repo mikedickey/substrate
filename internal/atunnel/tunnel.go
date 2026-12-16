@@ -225,10 +225,13 @@ type ActorEgress struct {
 	// certificateSource owns the actor key and renews its certificate via atelet.
 	certificateSource *egress.BrokerCertificateSource
 	expiresAt         time.Time
+	// proxyAuthExpiresAt is when the egress gateway token expires. It is zero
+	// when atelet issues none.
+	proxyAuthExpiresAt time.Time
 }
 
-// PrepareEgress mints the actor's certificate and builds its gateway client. A
-// nil gateway means the actor has no tunneled egress and yields a nil result.
+// PrepareEgress mints the actor's certificate, and its egress gateway token if
+// atelet issues one, and builds its gateway client. A nil gateway means the actor has no tunneled egress and yields a nil result.
 func (t *Tunnel) PrepareEgress(ctx context.Context, actor resources.ActorAttribution, gateway *ateworkerpb.EgressGateway) (*ActorEgress, error) {
 	if gateway == nil {
 		return nil, nil
@@ -258,17 +261,27 @@ func (t *Tunnel) PrepareEgress(ctx context.Context, actor resources.ActorAttribu
 	if err != nil {
 		return nil, fmt.Errorf("while obtaining actor certificate: %w", err)
 	}
-	gatewayClient, err := egress.NewClient(egress.ClientConfig{
+	// Like the certificate, a failed mint fails the activation. atelet answers
+	// enabled=false unless it was started with --egress-proxy-authorization.
+	proxyAuthEnabled, proxyAuthExpiresAt, err := certificateSource.MintProxyAuthorization(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("while obtaining egress proxy authorization: %w", err)
+	}
+	clientConfig := egress.ClientConfig{
 		GatewayAddress:       gateway.GetAddress(),
 		ServerName:           serverName,
 		GetClientCertificate: certificateSource.GetClientCertificate,
 		TrustBundlePath:      t.cfg.EgressTrustBundle,
 		DialControl:          linuxsys.TCPNotSentLowatControl(tcpNotSentLowat),
-	})
+	}
+	if proxyAuthEnabled {
+		clientConfig.ProxyAuthorization = certificateSource.ProxyAuthorization
+	}
+	gatewayClient, err := egress.NewClient(clientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("while configuring actor egress client: %w", err)
 	}
-	return &ActorEgress{client: gatewayClient, certificateSource: certificateSource, expiresAt: expiresAt}, nil
+	return &ActorEgress{client: gatewayClient, certificateSource: certificateSource, expiresAt: expiresAt, proxyAuthExpiresAt: proxyAuthExpiresAt}, nil
 }
 
 // ActivateEgress starts tunneling the actor's outbound traffic. Call it before
@@ -278,7 +291,11 @@ func (t *Tunnel) ActivateEgress(actor resources.ActorAttribution, actorEgress *A
 	if actorEgress == nil {
 		return nil
 	}
-	if err := t.Egress.Activate(actor.UID, actorEgress.client, actorEgress.certificateSource, actorEgress.expiresAt); err != nil {
+	var opts []egress.ActivateOption
+	if !actorEgress.proxyAuthExpiresAt.IsZero() {
+		opts = append(opts, egress.WithProxyAuthorization(actorEgress.certificateSource, actorEgress.proxyAuthExpiresAt))
+	}
+	if err := t.Egress.Activate(actor.UID, actorEgress.client, actorEgress.certificateSource, actorEgress.expiresAt, opts...); err != nil {
 		return fmt.Errorf("while activating actor egress: %w", err)
 	}
 	return nil

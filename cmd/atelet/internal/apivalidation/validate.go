@@ -44,6 +44,12 @@ func ValidateMintActorCertificateRequest(ctx context.Context, req *ateletpb.Mint
 	return Validate_MintActorCertificateRequest(ctx, operation.Operation{Type: operation.Create}, nil, req, nil)
 }
 
+// ValidateGetEgressProxyAuthorizationRequest runs the generated validation
+// for req.
+func ValidateGetEgressProxyAuthorizationRequest(ctx context.Context, req *ateletpb.GetEgressProxyAuthorizationRequest) field.ErrorList {
+	return Validate_GetEgressProxyAuthorizationRequest(ctx, operation.Operation{Type: operation.Create}, nil, req, nil)
+}
+
 // ValidateRunRequest runs the generated validation for req.
 func ValidateRunRequest(ctx context.Context, req *ateletpb.RunRequest) field.ErrorList {
 	return Validate_RunRequest(ctx, operation.Operation{Type: operation.Create}, nil, req, nil)

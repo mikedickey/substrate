@@ -85,6 +85,9 @@ type fakeWorker struct {
 	restored map[string]string
 	// runErr, if set, fails every RunWorkload after it recorded the request.
 	runErr error
+	// onRun, if non-nil, runs inside RunWorkload before it fails with runErr
+	// or succeeds.
+	onRun func()
 	// restoreErr, if set, fails every RestoreWorkload after it recorded the
 	// request, as a worker that could not start the sandbox would.
 	restoreErr error
@@ -162,6 +165,9 @@ func (f *fakeWorker) recordActorDirs(rpc string, actorDirs *ateworkerpb.ActorDir
 
 func (f *fakeWorker) RunWorkload(_ context.Context, req *ateworkerpb.RunWorkloadRequest) (*ateworkerpb.RunWorkloadResponse, error) {
 	f.recordActorDirs("RunWorkload", req.GetActorDirs())
+	if f.onRun != nil {
+		f.onRun()
+	}
 	if f.runErr != nil {
 		return nil, f.runErr
 	}
@@ -853,6 +859,111 @@ func TestRunFailureAfterRegistrationRemovesOwnRegistration(t *testing.T) {
 	}
 }
 
+// atelet records where an actor runs before it calls the worker, which asks
+// about the actor while it starts, and forgets the actor when the call fails.
+func TestRunRecordsTheActorHostForTheWorker(t *testing.T) {
+	const actorUID = "0f6c2b0e-1b7e-4b3f-9a6a-1d2c3e4f5a66"
+	want := actorHost{
+		ref:            resources.ActorRef{Atespace: "team-a", Name: "actor-run"},
+		workerPodUID:   "5f1c0d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f",
+		gatewayAddress: pluginEgressGateway,
+	}
+	for _, tc := range []struct {
+		name    string
+		runErr  error
+		wantRun bool
+	}{
+		{name: "worker starts the actor", wantRun: true},
+		{name: "worker fails", runErr: status.Error(codes.Canceled, "context canceled")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempNodeDirs(t)
+			s := &Atelet{
+				workerDialer:      newWorkerDialer(1),
+				imageCache:        newImageVolumeStore(t),
+				sandboxAssetCache: newTestAssetCache(t),
+				systemInfoVolumes: newSystemInfoVolumeRefresher(nil, nil),
+				snapshots:         snapshottracker.New(t.Context(), nil, clock.RealClock{}),
+			}
+			var seen actorHost
+			var seenOK bool
+			worker := &fakeWorker{runErr: tc.runErr, onRun: func() { seen, seenOK = s.actorHosts.get(actorUID) }}
+			serveFakeWorker(t, worker)
+			release := newGVisorTestRelease(t)
+			s.anonGCSClient = fakeObjectStorage{data: release.tarball}
+			pinnedImage := pushTestImage(t, imageVolumeTestRegistry(t)+"/actor:v1", singleFileLayer(t, "bin/app", "app"))
+			rec := testSandboxRecord(release)
+			advertiseRuntime(t, s, rec)
+			// A stale entry, as a crashed worker leaves, is replaced.
+			s.actorHosts.set(actorUID, actorHost{workerPodUID: "stale-worker"})
+			_, err := s.Run(t.Context(), &ateletpb.RunRequest{
+				Atespace:       "team-a",
+				ActorName:      "actor-run",
+				ActorUid:       actorUID,
+				WorkerPodUid:   want.workerPodUID,
+				SandboxRuntime: runtimeFor(t, rec),
+				Spec:           &ateletpb.WorkloadSpec{Containers: []*ateletpb.Container{{Name: "app", Image: pinnedImage, Command: []string{"/bin/app"}}}},
+				EgressGateway:  &ateletpb.EgressGateway{Address: pluginEgressGateway},
+			})
+			if (err == nil) != tc.wantRun {
+				t.Fatalf("Run error = %v, want success=%v", err, tc.wantRun)
+			}
+			if !seenOK || seen != want {
+				t.Errorf("host while the worker started the actor = %+v, %v; want %+v", seen, seenOK, want)
+			}
+			got, ok := s.actorHosts.get(actorUID)
+			if ok != tc.wantRun || (ok && got != want) {
+				t.Errorf("host after Run = %+v, %v; want present=%v", got, ok, tc.wantRun)
+			}
+		})
+	}
+}
+
+// A Checkpoint or a Terminate ends the actor's time on the worker, and a
+// Restore starts it again.
+func TestActorHostsFollowTheActorLifecycle(t *testing.T) {
+	a := runPluginActor(t)
+	want := actorHost{
+		ref:            resources.ActorRef{Atespace: "ate-demo", Name: "counter"},
+		workerPodUID:   pluginWorkerPodUID,
+		gatewayAddress: pluginEgressGateway,
+	}
+	checkHost := func(stage string, wantPresent bool) {
+		t.Helper()
+		got, ok := a.s.actorHosts.get(pluginActorUID)
+		if ok != wantPresent || (ok && got != want) {
+			t.Errorf("host %s = %+v, %v; want present=%v (%+v)", stage, got, ok, wantPresent, want)
+		}
+	}
+	checkHost("after Run", true)
+
+	if _, err := a.checkpoint(t, a.snapshot("pause-snap-1", 1), ateletpb.UploadMode_UPLOAD_MODE_DEFERRED); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	checkHost("after Checkpoint", false)
+
+	var duringRestore bool
+	a.worker.onRestore = func() { _, duringRestore = a.s.actorHosts.get(pluginActorUID) }
+	a.restoreLocal(t, "pause-snap-1", 1)
+	if !duringRestore {
+		t.Error("host was not recorded while the worker restored the actor")
+	}
+	checkHost("after Restore", true)
+
+	if _, err := a.s.Terminate(t.Context(), &ateletpb.TerminateRequest{
+		Atespace:              "ate-demo",
+		ActorName:             "counter",
+		ActorUid:              pluginActorUID,
+		ActorTemplateAtespace: "default",
+		ActorTemplateName:     "counter",
+		WorkerPodUid:          pluginWorkerPodUID,
+		Spec:                  a.spec,
+	}); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	checkHost("after Terminate", false)
+}
+
 // A Run whose RunWorkload fails, here as a canceled caller, keeps the staged
 // runsc: the worker may still be deleting the containers it started with it.
 func TestRunFailureAtWorkerKeepsSandboxAssets(t *testing.T) {
@@ -1538,6 +1649,8 @@ func TestTerminateWorkerFailurePreservesState(t *testing.T) {
 const (
 	pluginActorUID     = "01234567-89ab-cdef-0123-456789abcdef"
 	pluginWorkerPodUID = "5f1c0d2e-3a4b-4c5d-8e9f-0a1b2c3d4e5f"
+	// pluginEgressGateway is the gateway the actor's Run and Restore name.
+	pluginEgressGateway = "egress.ate-system.svc:443"
 )
 
 // pluginActor is an actor running on a fake worker, on a herder whose snapshot
@@ -1586,6 +1699,7 @@ func runPluginActor(t *testing.T) *pluginActor {
 		WorkerPodUid:          pluginWorkerPodUID,
 		SandboxRuntime:        runtimeFor(t, a.rec),
 		Spec:                  a.spec,
+		EgressGateway:         &ateletpb.EgressGateway{Address: pluginEgressGateway},
 	}); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -1634,6 +1748,7 @@ func (a *pluginActor) restoreLocal(t *testing.T, name string, generation int32) 
 		SandboxRuntime:        runtimeFor(t, a.rec),
 		Spec:                  a.spec,
 		Snapshot:              a.snapshot(name, generation),
+		EgressGateway:         &ateletpb.EgressGateway{Address: pluginEgressGateway},
 	}); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}

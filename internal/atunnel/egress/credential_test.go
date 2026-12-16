@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestBrokerCertificateSourceMintsAndReusesKey(t *testing.T) {
@@ -92,6 +93,21 @@ type workerSupportStub struct {
 	failFirst int
 	failCode  codes.Code
 	calls     int
+
+	// proxyAuthorization is the GetEgressProxyAuthorization answer, and
+	// proxyAuthorizationReqs records what it was asked.
+	proxyAuthorization     *ateletpb.GetEgressProxyAuthorizationResponse
+	proxyAuthorizationReqs []*ateletpb.GetEgressProxyAuthorizationRequest
+}
+
+func (s *workerSupportStub) GetEgressProxyAuthorization(_ context.Context, req *ateletpb.GetEgressProxyAuthorizationRequest) (*ateletpb.GetEgressProxyAuthorizationResponse, error) {
+	s.calls++
+	s.proxyAuthorizationReqs = append(s.proxyAuthorizationReqs, req)
+	if s.failFirst > 0 {
+		s.failFirst--
+		return nil, status.Error(s.failCode, "broker busy")
+	}
+	return s.proxyAuthorization, nil
 }
 
 func (s *workerSupportStub) MintActorCertificate(_ context.Context, req *ateletpb.MintActorCertificateRequest) (*ateletpb.MintActorCertificateResponse, error) {
@@ -261,4 +277,101 @@ func TestBrokerCertificateSourceDoesNotRetryOtherErrors(t *testing.T) {
 	if broker.calls != 1 {
 		t.Fatalf("broker calls = %d, want 1 (no retry)", broker.calls)
 	}
+}
+
+func TestBrokerCertificateSourceMintsProxyAuthorization(t *testing.T) {
+	source, broker := newTestBrokerCertificateSource(t, testAteletIdentity("node-a"), time.Hour)
+	expiry := time.Now().Add(time.Hour).Truncate(time.Second)
+	broker.proxyAuthorization = &ateletpb.GetEgressProxyAuthorizationResponse{Enabled: true, Token: "gateway-token", ExpireTime: timestamppb.New(expiry)}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	enabled, expiresAt, err := source.MintProxyAuthorization(ctx)
+	if err != nil || !enabled || !expiresAt.Equal(expiry) {
+		t.Fatalf("MintProxyAuthorization = %v, %v, %v, want enabled until %v", enabled, expiresAt, err, expiry)
+	}
+	if got, err := source.ProxyAuthorization(); err != nil || got != "Bearer gateway-token" {
+		t.Fatalf("ProxyAuthorization = %q, %v, want Bearer gateway-token", got, err)
+	}
+	req := broker.proxyAuthorizationReqs[0]
+	if req.GetActorAtespace() != "actor-atespace" || req.GetActorName() != "actor-name" || req.GetActorUid() != "actor-uid" {
+		t.Errorf("request names %s/%s uid=%s", req.GetActorAtespace(), req.GetActorName(), req.GetActorUid())
+	}
+}
+
+func TestBrokerCertificateSourceProxyAuthorizationDisabled(t *testing.T) {
+	source, broker := newTestBrokerCertificateSource(t, testAteletIdentity("node-a"), time.Hour)
+	broker.proxyAuthorization = &ateletpb.GetEgressProxyAuthorizationResponse{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	enabled, _, err := source.MintProxyAuthorization(ctx)
+	if err != nil || enabled {
+		t.Fatalf("MintProxyAuthorization = %v, %v, want disabled", enabled, err)
+	}
+	if got, err := source.ProxyAuthorization(); err == nil {
+		t.Fatalf("ProxyAuthorization = %q, want an error with no token minted", got)
+	}
+}
+
+func TestBrokerCertificateSourceRejectsUnusableProxyAuthorization(t *testing.T) {
+	for name, resp := range map[string]*ateletpb.GetEgressProxyAuthorizationResponse{
+		"no token":  {Enabled: true, ExpireTime: timestamppb.New(time.Now().Add(time.Hour))},
+		"expired":   {Enabled: true, Token: "gateway-token", ExpireTime: timestamppb.New(time.Now().Add(-time.Minute))},
+		"no expiry": {Enabled: true, Token: "gateway-token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source, broker := newTestBrokerCertificateSource(t, testAteletIdentity("node-a"), time.Hour)
+			broker.proxyAuthorization = resp
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, _, err := source.MintProxyAuthorization(ctx); err == nil {
+				t.Fatal("MintProxyAuthorization accepted it")
+			}
+			if _, err := source.ProxyAuthorization(); err == nil {
+				t.Fatal("ProxyAuthorization returned a token that was rejected")
+			}
+		})
+	}
+}
+
+func TestBrokerCertificateSourceProxyAuthorizationExpires(t *testing.T) {
+	source, broker := newTestBrokerCertificateSource(t, testAteletIdentity("node-a"), time.Hour)
+	expiry := time.Now().Add(50 * time.Millisecond)
+	broker.proxyAuthorization = &ateletpb.GetEgressProxyAuthorizationResponse{Enabled: true, Token: "gateway-token", ExpireTime: timestamppb.New(expiry)}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, _, err := source.MintProxyAuthorization(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the token to expire", func() bool { _, err := source.ProxyAuthorization(); return err != nil })
+}
+
+func TestBrokerCertificateSourceProxyAuthorizationErrors(t *testing.T) {
+	t.Run("retries Unavailable", func(t *testing.T) {
+		source, broker := newTestBrokerCertificateSource(t, testAteletIdentity("node-a"), time.Hour)
+		broker.failFirst, broker.failCode = 2, codes.Unavailable
+		broker.proxyAuthorization = &ateletpb.GetEgressProxyAuthorizationResponse{Enabled: true, Token: "gateway-token", ExpireTime: timestamppb.New(time.Now().Add(time.Hour))}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, _, err := source.MintProxyAuthorization(ctx); err != nil {
+			t.Fatalf("MintProxyAuthorization after two Unavailable answers: %v", err)
+		}
+		if broker.calls != 3 {
+			t.Fatalf("broker calls = %d, want 3", broker.calls)
+		}
+	})
+	t.Run("passes other codes through without retry", func(t *testing.T) {
+		source, broker := newTestBrokerCertificateSource(t, testAteletIdentity("node-a"), time.Hour)
+		broker.failFirst, broker.failCode = 1, codes.NotFound
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _, err := source.MintProxyAuthorization(ctx)
+		if status.Code(err) != codes.NotFound {
+			t.Fatalf("error = %v, want NotFound", err)
+		}
+		if broker.calls != 1 {
+			t.Fatalf("broker calls = %d, want 1 (no retry)", broker.calls)
+		}
+	})
 }
